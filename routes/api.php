@@ -78,13 +78,9 @@ Route::middleware('auth:sanctum')->group(function () {
         ->middleware('throttle:60,1')
         ->name('orders.shipment.show');
 
-    // Orders
     Route::post('/checkout', [CheckoutController::class, 'store'])
         ->middleware('throttle:10,1')
         ->name('checkout.store');
-
-    Route::post('/orders/{order}/payment', [PaymentController::class, 'store'])
-        ->name('orders.payment.store');
 
     // Shipping
     Route::post('/shipping/rates', ShippingRateController::class)
