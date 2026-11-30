@@ -2,133 +2,215 @@
 
 namespace App\Services;
 
+use App\Contracts\SnapGateway;
 use App\Models\Order;
 use App\Models\Payment;
 use App\Models\User;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Midtrans\Config;
-use Midtrans\Snap;
 use RuntimeException;
 
 class MidtransService
 {
     public function createPayment(User $user, int $orderId): Payment
     {
-        return DB::transaction(function () use ($user, $orderId) {
+        $lock = Cache::lock(
+            'midtrans-payment-init:order:'.$orderId,
+            180
+        );
 
-            // Kunci order agar dua request pembayaran bersamaan
-            // tidak membuat transaksi baru secara bersamaan.
-            $order = Order::query()
-                ->where('user_id', $user->id)
-                ->whereKey($orderId)
-                ->lockForUpdate()
-                ->with(['items', 'payments'])
-                ->firstOrFail();
-
-            if (
-                $order->status !== 'pending' ||
-                $order->payment_status !== 'pending'
-            ) {
-                throw new RuntimeException(
-                    'Pesanan tidak dapat dibayar.'
-                );
-            }
-
-            if (
-                ! $order->payment_deadline_at ||
-                $order->payment_deadline_at->isPast()
-            ) {
-                throw new RuntimeException(
-                    'Batas waktu pembayaran telah berakhir.'
-                );
-            }
-
-            // Gunakan Snap token yang sudah ada jika masih tersedia.
-            $existingPayment = $order->payments()
-                ->where('provider', 'midtrans')
-                ->where('status', 'pending')
-                ->whereNotNull('snap_token')
-                ->latest('id')
-                ->first();
-
-            if ($existingPayment) {
-                return $existingPayment;
-            }
-
-            $this->configureMidtrans();
-
-            $providerOrderId = $order->order_number
-                .'-P-'
-                .Str::upper(Str::random(6));
-
-            $grossAmount = (int) round(
-                (float) $order->grand_total
+        if (! $lock->get()) {
+            throw new RuntimeException(
+                'Pembayaran sedang diproses. Silakan coba kembali.'
             );
+        }
 
-            if ($grossAmount <= 0) {
-                throw new RuntimeException(
-                    'Nominal pembayaran tidak valid.'
+        try {
+            // Prepare payment inside a database transaction.
+            $prepared = DB::transaction(function () use (
+                $user,
+                $orderId
+            ) {
+                $order = Order::query()
+                    ->where('user_id', $user->id)
+                    ->whereKey($orderId)
+                    ->lockForUpdate()
+                    ->with(['items', 'payments'])
+                    ->firstOrFail();
+
+                if (
+                    $order->status !== 'pending' ||
+                    $order->payment_status !== 'pending'
+                ) {
+                    throw new RuntimeException(
+                        'Pesanan tidak dapat dibayar.'
+                    );
+                }
+
+                if (
+                    ! $order->payment_deadline_at ||
+                    $order->payment_deadline_at->isPast()
+                ) {
+                    throw new RuntimeException(
+                        'Batas waktu pembayaran telah berakhir.'
+                    );
+                }
+
+                $existingPayment = $order->payments()
+                    ->where('provider', 'midtrans')
+                    ->whereIn('status', ['pending', 'initializing'])
+                    ->latest('id')
+                    ->first();
+
+                // Return existing Snap payment without calling gateway.
+                if ($existingPayment?->snap_token) {
+                    if ($existingPayment->status === 'initializing') {
+                        $existingPayment->status = 'pending';
+                        $existingPayment->save();
+                    }
+
+                    return [
+                        'payment' => $existingPayment->fresh(),
+                        'params' => null,
+                    ];
+                }
+
+                $this->configureMidtrans();
+
+                $providerOrderId = $existingPayment?->provider_order_id
+                    ?? (
+                        $order->order_number
+                        .'-P-'
+                        .Str::upper(Str::random(6))
+                    );
+
+                $grossAmount = (int) round(
+                    (float) $order->grand_total
                 );
-            }
 
-            $itemDetails = $this->buildItemDetails($order);
+                if ($grossAmount <= 0) {
+                    throw new RuntimeException(
+                        'Nominal pembayaran tidak valid.'
+                    );
+                }
 
-            $itemDetailsTotal = collect($itemDetails)->sum(
-                fn (array $item) => $item['price'] * $item['quantity']
-            );
+                $itemDetails = $this->buildItemDetails($order);
 
-            if ($itemDetailsTotal !== $grossAmount) {
-                throw new RuntimeException(
-                    'Total item pembayaran tidak sesuai dengan total pesanan.'
+                $itemDetailsTotal = collect($itemDetails)->sum(
+                    fn (array $item) => $item['price'] * $item['quantity']
                 );
-            }
 
-            $user = $order->user()->firstOrFail();
+                if ($itemDetailsTotal !== $grossAmount) {
+                    throw new RuntimeException(
+                        'Total item pembayaran tidak sesuai dengan total pesanan.'
+                    );
+                }
 
-            $shippingAddress = $order->shipping_address_snapshot;
+                $customer = $order->user()->firstOrFail();
+                $shippingAddress = $order->shipping_address_snapshot;
 
-            $customerDetails = [
-                'first_name' => $shippingAddress['recipient_name'],
-                'email' => $user->email,
-                'phone' => $shippingAddress['phone'],
-                'shipping_address' => [
+                $customerDetails = [
                     'first_name' => $shippingAddress['recipient_name'],
+                    'email' => $customer->email,
                     'phone' => $shippingAddress['phone'],
-                    'address' => $shippingAddress['address_line'],
-                    'city' => $shippingAddress['city'],
-                    'postal_code' => $shippingAddress['postal_code'],
-                    'country_code' => 'IDN',
-                ],
-            ];
+                    'shipping_address' => [
+                        'first_name' => $shippingAddress['recipient_name'],
+                        'phone' => $shippingAddress['phone'],
+                        'address' => $shippingAddress['address_line'],
+                        'city' => $shippingAddress['city'],
+                        'postal_code' => $shippingAddress['postal_code'],
+                        'country_code' => 'IDN',
+                    ],
+                ];
 
-            $params = [
-                'transaction_details' => [
-                    'order_id' => $providerOrderId,
+                $params = [
+                    'transaction_details' => [
+                        'order_id' => $providerOrderId,
+                        'gross_amount' => $grossAmount,
+                    ],
+                    'item_details' => $itemDetails,
+                    'customer_details' => $customerDetails,
+                ];
+
+                $paymentData = [
+                    'provider' => 'midtrans',
+                    'provider_order_id' => $providerOrderId,
                     'gross_amount' => $grossAmount,
-                ],
+                    'snap_token' => null,
+                    'redirect_url' => null,
+                    'status' => 'initializing',
+                ];
 
-                'item_details' => $itemDetails,
+                if ($existingPayment) {
+                    $existingPayment->update($paymentData);
+                    $payment = $existingPayment->fresh();
+                } else {
+                    $payment = $order->payments()->create($paymentData);
+                }
 
-                'customer_details' => $customerDetails,
-            ];
+                return [
+                    'payment' => $payment,
+                    'params' => $params,
+                ];
+            }, 3);
 
-            // Request ke Midtrans dilakukan setelah order dikunci.
-            // Ini menjaga agar proses expiration tidak mengubah
-            // order ketika transaksi sedang dibuat.
-            $snapResponse = Snap::createTransaction($params);
+            // Existing payment with Snap token needs no gateway request.
+            if ($prepared['params'] === null) {
+                return $prepared['payment'];
+            }
 
-            $payment = $order->payments()->create([
-                'provider' => 'midtrans',
-                'provider_order_id' => $providerOrderId,
-                'snap_token' => $snapResponse->token,
-                'redirect_url' => $snapResponse->redirect_url,
-                'gross_amount' => $grossAmount,
-                'status' => 'pending',
-            ]);
+            // Gateway request is outside the database transaction,
+            // but remains protected by the cache lock.
+            $snapResponse = $this->snapGateway->createTransaction(
+                $prepared['params']
+            );
 
-            return $payment;
-        }, 3);
+            // Persist gateway response in a separate transaction.
+
+            return DB::transaction(function () use (
+                $prepared,
+                $snapResponse
+            ) {
+                // Lock the order first to synchronize with order expiration.
+                $order = Order::query()
+                    ->whereKey($prepared['payment']->order_id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                $payment = Payment::query()
+                    ->whereKey($prepared['payment']->id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                // Do not persist a late Snap response if the order
+                // is no longer eligible for payment.
+                if (
+                    $order->status !== 'pending' ||
+                    $order->payment_status !== 'pending' ||
+                    ! $order->payment_deadline_at ||
+                    $order->payment_deadline_at->isPast()
+                ) {
+                    return $payment->fresh();
+                }
+
+                $payment->snap_token = $snapResponse['token'];
+                $payment->redirect_url = $snapResponse['redirect_url'];
+
+                // Preserve terminal payment states applied by webhooks.
+                if ($payment->status === 'initializing') {
+                    $payment->status = 'pending';
+                }
+
+                $payment->save();
+
+                return $payment->fresh();
+            }, 3);
+        } finally {
+            // Release lock whether the process succeeds or fails.
+            $lock->release();
+        }
     }
 
     private function configureMidtrans(): void
@@ -198,4 +280,8 @@ class MidtransService
 
         return $items;
     }
+
+    public function __construct(
+        private readonly SnapGateway $snapGateway,
+    ) {}
 }
