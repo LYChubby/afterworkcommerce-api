@@ -15,6 +15,7 @@ use App\Http\Controllers\Api\ForgotPasswordController;
 use App\Http\Controllers\Api\GoogleAuthController;
 use App\Http\Controllers\Api\LoginController;
 use App\Http\Controllers\Api\MidtransNotificationController;
+use App\Http\Controllers\Api\OrderController;
 use App\Http\Controllers\Api\OrderShipmentController;
 use App\Http\Controllers\Api\PaymentController;
 use App\Http\Controllers\Api\ProductController;
@@ -77,6 +78,9 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/orders/{order}/shipment', [OrderShipmentController::class, 'show'])
         ->middleware('throttle:60,1')
         ->name('orders.shipment.show');
+
+    Route::get('/orders/{order:uuid}', [OrderController::class, 'show'])
+        ->name('orders.show');
 
     Route::post('/checkout', [CheckoutController::class, 'store'])
         ->middleware('throttle:10,1')
