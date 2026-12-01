@@ -72,6 +72,11 @@ class OrderCancellationService
                 );
             }
 
+            // Setelah semua reservasi berhasil dilepaskan,
+            // perbarui status pembayaran.
+            $order->payment_status = 'cancelled';
+            $order->save();
+
             return $order->fresh([
                 'items',
                 'inventoryReservations',
@@ -134,8 +139,10 @@ class OrderCancellationService
                 );
             }
 
-            // Setelah semua reservasi dilepaskan, tandai expired.
+            // Setelah semua reservasi dilepaskan, tandai order
+            // dan status pembayarannya sebagai expired.
             $order->status = 'expired';
+            $order->payment_status = 'expired';
             $order->save();
 
             return $order->fresh([

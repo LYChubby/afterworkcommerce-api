@@ -53,11 +53,15 @@ class MidtransNotificationService
 
             $this->validateGrossAmount($payment, $payload);
 
-            // Jangan memproses ulang pembayaran yang sudah final.
+            // Status terminal tidak boleh berubah akibat notifikasi berikutnya.
             if (in_array($payment->status, [
                 'paid',
                 'paid_late',
                 'paid_duplicate',
+                'failed',
+                'expired',
+                'cancelled',
+                'refunded',
             ], true)) {
                 return;
             }
@@ -86,6 +90,18 @@ class MidtransNotificationService
                     $order,
                     $payment
                 );
+
+                return;
+            }
+
+            // Notifikasi pending tidak boleh menurunkan status challenge.
+            // Namun, status challenge tetap dapat berubah melalui
+            // notifikasi capture deny atau settlement yang valid.
+            if (
+                $payment->status === 'challenge' &&
+                $transactionStatus === 'pending'
+            ) {
+                $payment->save();
 
                 return;
             }
@@ -124,19 +140,116 @@ class MidtransNotificationService
             }
         }
 
-        if (! is_numeric($payload['gross_amount'])) {
+        $orderId = (string) $payload['order_id'];
+
+        if (
+            $orderId !== trim($orderId) ||
+            preg_match('/[\x00-\x1F\x7F]/', $orderId)
+        ) {
+            throw new InvalidArgumentException(
+                'Order ID notifikasi tidak valid.'
+            );
+        }
+
+        if (! preg_match('/\A[a-fA-F0-9]{128}\z/', (string) $payload['signature_key'])) {
+            throw new InvalidArgumentException(
+                'Signature key notifikasi tidak valid.'
+            );
+        }
+
+        $allowedTransactionStatuses = [
+            'pending',
+            'settlement',
+            'capture',
+            'deny',
+            'cancel',
+            'expire',
+            'refund',
+            'partial_refund',
+        ];
+
+        $rawTransactionStatus = (string) $payload['transaction_status'];
+
+        if ($rawTransactionStatus !== trim($rawTransactionStatus)) {
+            throw new InvalidArgumentException(
+                'Status transaksi notifikasi tidak valid.'
+            );
+        }
+
+        $transactionStatus = strtolower($rawTransactionStatus);
+
+        if (! in_array($transactionStatus, $allowedTransactionStatuses, true)) {
+            throw new InvalidArgumentException(
+                'Status transaksi notifikasi tidak valid.'
+            );
+        }
+
+        $allowedFraudStatuses = [
+            'accept',
+            'challenge',
+            'deny',
+        ];
+
+        if ($transactionStatus === 'capture' && ! array_key_exists('fraud_status', $payload)) {
+            throw new InvalidArgumentException(
+                'Fraud status notifikasi tidak valid.'
+            );
+        }
+
+        if (array_key_exists('fraud_status', $payload)) {
+            $fraudStatus = $payload['fraud_status'];
+
+            if (
+                ! is_string($fraudStatus) ||
+                $fraudStatus !== trim($fraudStatus) ||
+                ! in_array(
+                    strtolower($fraudStatus),
+                    $allowedFraudStatuses,
+                    true
+                )
+            ) {
+                throw new InvalidArgumentException(
+                    'Fraud status notifikasi tidak valid.'
+                );
+            }
+        }
+
+        if (! in_array($transactionStatus, $allowedTransactionStatuses, true)) {
+            throw new InvalidArgumentException(
+                'Status transaksi notifikasi tidak valid.'
+            );
+        }
+
+        if (preg_match('/[\x00-\x1F\x7F]/', (string) $payload['transaction_id'])) {
+            throw new InvalidArgumentException(
+                'Transaction ID notifikasi tidak valid.'
+            );
+        }
+
+        if (! preg_match('/^\d{3}$/D', (string) $payload['status_code'])) {
+            throw new InvalidArgumentException(
+                'Status code notifikasi tidak valid.'
+            );
+        }
+
+        $grossAmount = (string) $payload['gross_amount'];
+
+        if (! preg_match('/^\d+(?:\.\d{1,2})?$/D', $grossAmount)) {
             throw new InvalidArgumentException(
                 'Nominal pembayaran tidak valid.'
             );
         }
 
-        if (
-            isset($payload['currency']) &&
-            strtoupper($payload['currency']) !== 'IDR'
-        ) {
-            throw new InvalidArgumentException(
-                'Mata uang pembayaran tidak sesuai.'
-            );
+        if (array_key_exists('currency', $payload)) {
+            if (
+                ! is_string($payload['currency']) ||
+                trim($payload['currency']) === '' ||
+                strtoupper(trim($payload['currency'])) !== 'IDR'
+            ) {
+                throw new InvalidArgumentException(
+                    'Mata uang pembayaran tidak sesuai.'
+                );
+            }
         }
     }
 
@@ -292,11 +405,16 @@ class MidtransNotificationService
         string $transactionStatus,
         ?string $fraudStatus
     ): string {
-        if (
-            $transactionStatus === 'capture' &&
-            strtolower((string) $fraudStatus) === 'challenge'
-        ) {
-            return 'challenge';
+        $fraudStatus = strtolower((string) $fraudStatus);
+
+        if ($transactionStatus === 'capture') {
+            if ($fraudStatus === 'challenge') {
+                return 'challenge';
+            }
+
+            if ($fraudStatus === 'deny') {
+                return 'failed';
+            }
         }
 
         return match ($transactionStatus) {
